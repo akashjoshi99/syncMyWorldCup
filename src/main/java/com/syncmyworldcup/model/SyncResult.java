@@ -1,5 +1,6 @@
 package com.syncmyworldcup.model;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -11,6 +12,9 @@ public class SyncResult {
     private int totalMatches;
     private String calendarUrl;
     private List<String> warnings = new ArrayList<>();
+
+    @JsonIgnore
+    private List<String> removedMatchIds = new ArrayList<>();
 
     public static SyncResult of(int created, int skipped, int totalMatches, String calendarUrl) {
         SyncResult result = new SyncResult();
@@ -76,5 +80,13 @@ public class SyncResult {
 
     public void setWarnings(List<String> warnings) {
         this.warnings = warnings;
+    }
+
+    public List<String> getRemovedMatchIds() {
+        return removedMatchIds;
+    }
+
+    public void setRemovedMatchIds(List<String> removedMatchIds) {
+        this.removedMatchIds = removedMatchIds;
     }
 }

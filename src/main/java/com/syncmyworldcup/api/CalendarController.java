@@ -78,7 +78,7 @@ public class CalendarController {
         }
 
         SyncResult result = orchestrator.remove(account, teamIds, selectAll);
-        subscriptionService.recordRemove(account, teamIds, requestSelectAll);
+        subscriptionService.recordRemove(account, teamIds, requestSelectAll, result.getRemovedMatchIds());
         return result;
     }
 

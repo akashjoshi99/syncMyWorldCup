@@ -28,7 +28,9 @@ export function DonePanel({ result, action, onReset }: DonePanelProps) {
       <h2 className="font-display text-5xl">{isRemove ? 'Calendar Updated' : "You're Match Ready!"}</h2>
       <p className="mt-4 text-lg text-slate-300">
         {isRemove
-          ? `${result.deleted} events removed · ${result.skipped} not found · ${result.totalMatches} total matches`
+          ? result.deleted > 0
+            ? `${result.deleted} events removed${result.skipped > 0 ? ` · ${result.skipped} not found` : ''} · ${result.totalMatches} total matches`
+            : `No events removed · ${result.skipped} not found · ${result.totalMatches} total matches`
           : `${result.created} new events added · ${result.skipped} already synced · ${result.totalMatches} total matches`}
       </p>
       {result.warnings?.length > 0 && (

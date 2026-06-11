@@ -9,18 +9,20 @@ import com.google.api.services.calendar.model.CalendarListEntry;
 import com.google.api.services.calendar.model.Event;
 import com.google.api.services.calendar.model.EventDateTime;
 import com.google.auth.http.HttpCredentialsAdapter;
-import com.google.auth.oauth2.GoogleCredentials;
 import com.google.auth.oauth2.UserCredentials;
+import com.syncmyworldcup.model.CalendarEvent;
 import com.syncmyworldcup.model.MatchFixture;
 import com.syncmyworldcup.model.SyncResult;
 import com.syncmyworldcup.model.UserAccount;
+import com.syncmyworldcup.repository.CalendarEventRepository;
 import com.syncmyworldcup.repository.UserAccountRepository;
+import com.syncmyworldcup.subscription.TeamSubscriptionService;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
-import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -38,19 +40,27 @@ public class GoogleCalendarProvider implements CalendarProvider {
     private static final String CALENDAR_NAME = "FIFA World Cup 2026";
     private static final String EVENT_SOURCE = "sync-my-worldcup";
     private static final Pattern TIME_PATTERN = Pattern.compile("(\\d{1,2}):(\\d{2})\\s*UTC([+-]\\d+)");
+    private static final DateTime WORLD_CUP_START = new DateTime("2026-06-01T00:00:00.000Z");
+    private static final DateTime WORLD_CUP_END = new DateTime("2026-07-20T23:59:59.000Z");
 
     private final TokenEncryptionService encryptionService;
     private final UserAccountRepository userAccountRepository;
+    private final CalendarEventRepository calendarEventRepository;
+    private final TeamSubscriptionService subscriptionService;
     private final String clientId;
     private final String clientSecret;
 
     public GoogleCalendarProvider(
             TokenEncryptionService encryptionService,
             UserAccountRepository userAccountRepository,
+            CalendarEventRepository calendarEventRepository,
+            TeamSubscriptionService subscriptionService,
             @Value("${spring.security.oauth2.client.registration.google.client-id}") String clientId,
             @Value("${spring.security.oauth2.client.registration.google.client-secret}") String clientSecret) {
         this.encryptionService = encryptionService;
         this.userAccountRepository = userAccountRepository;
+        this.calendarEventRepository = calendarEventRepository;
+        this.subscriptionService = subscriptionService;
         this.clientId = clientId;
         this.clientSecret = clientSecret;
     }
@@ -68,18 +78,19 @@ public class GoogleCalendarProvider implements CalendarProvider {
 
         try {
             Calendar calendarService = buildCalendarService(user);
-            String calendarId = ensureDedicatedCalendar(calendarService, user);
+            String calendarId = resolveCalendarId(calendarService, user);
             int created = 0;
             int skipped = 0;
             ZoneId zoneId = ZoneId.of(timezone != null && !timezone.isBlank() ? timezone : "UTC");
 
             for (MatchFixture match : matches) {
-                if (eventExists(calendarService, calendarId, match.getMatchId())) {
+                if (eventExists(calendarService, user, calendarId, match.getMatchId())) {
                     skipped++;
                     continue;
                 }
                 Event event = buildEvent(match, zoneId);
-                calendarService.events().insert(calendarId, event).execute();
+                Event createdEvent = calendarService.events().insert(calendarId, event).execute();
+                subscriptionService.recordSyncedEvent(user, match, calendarId, createdEvent.getId());
                 created++;
             }
 
@@ -87,7 +98,7 @@ public class GoogleCalendarProvider implements CalendarProvider {
             user.setUpdatedAt(java.time.Instant.now());
             userAccountRepository.save(user);
 
-            String calendarUrl = "https://calendar.google.com/calendar/r?cid=" + calendarId;
+            String calendarUrl = calendarLink(calendarId);
             SyncResult result = SyncResult.of(created, skipped, matches.size(), calendarUrl);
             if (skipped > 0) {
                 result.getWarnings().add(skipped + " matches were already on your calendar.");
@@ -104,28 +115,30 @@ public class GoogleCalendarProvider implements CalendarProvider {
         if (user.getEncryptedRefreshToken() == null) {
             throw new IllegalStateException("Google refresh token missing. Please sign out and sign in again.");
         }
-        if (user.getGoogleCalendarId() == null || user.getGoogleCalendarId().isBlank()) {
-            throw new IllegalStateException("No synced calendar found. Sync teams first.");
-        }
 
         try {
             Calendar calendarService = buildCalendarService(user);
-            String calendarId = user.getGoogleCalendarId();
+            String calendarId = resolveCalendarId(calendarService, user);
             int deleted = 0;
             int skipped = 0;
+            List<String> removedMatchIds = new ArrayList<>();
 
             for (MatchFixture match : matches) {
-                if (deleteEventForMatch(calendarService, calendarId, match.getMatchId())) {
+                if (deleteEventForMatch(calendarService, user, calendarId, match.getMatchId())) {
                     deleted++;
+                    removedMatchIds.add(match.getMatchId());
                 } else {
                     skipped++;
                 }
             }
 
-            String calendarUrl = "https://calendar.google.com/calendar/r?cid=" + calendarId;
+            String calendarUrl = calendarLink(calendarId);
             SyncResult result = SyncResult.removed(deleted, skipped, matches.size(), calendarUrl);
-            if (skipped > 0) {
-                result.getWarnings().add(skipped + " matches were not on your calendar.");
+            result.setRemovedMatchIds(removedMatchIds);
+            if (deleted == 0) {
+                result.getWarnings().add("No synced events were found to remove. Try syncing again first.");
+            } else if (skipped > 0) {
+                result.getWarnings().add(skipped + " matches were not found on your calendar.");
             }
             return result;
         } catch (Exception e) {
@@ -151,15 +164,20 @@ public class GoogleCalendarProvider implements CalendarProvider {
                 .build();
     }
 
-    private String ensureDedicatedCalendar(Calendar calendarService, UserAccount user) throws Exception {
+    private String resolveCalendarId(Calendar calendarService, UserAccount user) throws Exception {
         if (user.getGoogleCalendarId() != null && !user.getGoogleCalendarId().isBlank()) {
             return user.getGoogleCalendarId();
         }
 
         CalendarList calendarList = calendarService.calendarList().list().execute();
-        for (CalendarListEntry entry : calendarList.getItems()) {
-            if (CALENDAR_NAME.equalsIgnoreCase(entry.getSummary())) {
-                return entry.getId();
+        if (calendarList.getItems() != null) {
+            for (CalendarListEntry entry : calendarList.getItems()) {
+                if (CALENDAR_NAME.equalsIgnoreCase(entry.getSummary())) {
+                    user.setGoogleCalendarId(entry.getId());
+                    user.setUpdatedAt(java.time.Instant.now());
+                    userAccountRepository.save(user);
+                    return entry.getId();
+                }
             }
         }
 
@@ -170,31 +188,88 @@ public class GoogleCalendarProvider implements CalendarProvider {
                         .setTimeZone("UTC");
         com.google.api.services.calendar.model.Calendar created =
                 calendarService.calendars().insert(newCalendar).execute();
+        user.setGoogleCalendarId(created.getId());
+        user.setUpdatedAt(java.time.Instant.now());
+        userAccountRepository.save(user);
         return created.getId();
     }
 
-    private boolean eventExists(Calendar calendarService, String calendarId, String matchId) throws Exception {
+    private boolean eventExists(Calendar calendarService, UserAccount user, String calendarId, String matchId)
+            throws Exception {
+        if (calendarEventRepository.findByUserIdAndMatchId(user.getId(), matchId).isPresent()) {
+            return true;
+        }
         return findEvent(calendarService, calendarId, matchId) != null;
     }
 
-    private boolean deleteEventForMatch(Calendar calendarService, String calendarId, String matchId) throws Exception {
+    private boolean deleteEventForMatch(
+            Calendar calendarService, UserAccount user, String calendarId, String matchId) throws Exception {
+        var stored = calendarEventRepository.findByUserIdAndMatchId(user.getId(), matchId);
+        if (stored.isPresent()) {
+            CalendarEvent record = stored.get();
+            String targetCalendarId = record.getCalendarId() != null ? record.getCalendarId() : calendarId;
+            try {
+                calendarService.events().delete(targetCalendarId, record.getGoogleEventId()).execute();
+                calendarEventRepository.delete(record);
+                return true;
+            } catch (Exception e) {
+                log.warn("Stored Google event delete failed for match {}, falling back to lookup", matchId, e);
+            }
+        }
+
         Event event = findEvent(calendarService, calendarId, matchId);
         if (event == null) {
             return false;
         }
         calendarService.events().delete(calendarId, event.getId()).execute();
+        stored.ifPresent(calendarEventRepository::delete);
         return true;
     }
 
     private Event findEvent(Calendar calendarService, String calendarId, String matchId) throws Exception {
-        var events = calendarService.events().list(calendarId)
+        var filtered = calendarService.events().list(calendarId)
                 .setPrivateExtendedProperty(List.of("matchId=" + matchId))
-                .setMaxResults(1)
+                .setMaxResults(5)
                 .execute();
-        if (events.getItems() == null || events.getItems().isEmpty()) {
+        if (filtered.getItems() != null && !filtered.getItems().isEmpty()) {
+            return filtered.getItems().get(0);
+        }
+        return scanForEvent(calendarService, calendarId, matchId);
+    }
+
+    private Event scanForEvent(Calendar calendarService, String calendarId, String matchId) throws Exception {
+        String pageToken = null;
+        do {
+            var listRequest = calendarService.events().list(calendarId)
+                    .setTimeMin(WORLD_CUP_START)
+                    .setTimeMax(WORLD_CUP_END)
+                    .setSingleEvents(true)
+                    .setMaxResults(250);
+            if (pageToken != null) {
+                listRequest.setPageToken(pageToken);
+            }
+            var events = listRequest.execute();
+            if (events.getItems() != null) {
+                for (Event event : events.getItems()) {
+                    if (matchId.equals(readPrivateProperty(event, "matchId"))) {
+                        return event;
+                    }
+                }
+            }
+            pageToken = events.getNextPageToken();
+        } while (pageToken != null);
+        return null;
+    }
+
+    private String readPrivateProperty(Event event, String key) {
+        if (event.getExtendedProperties() == null || event.getExtendedProperties().getPrivate() == null) {
             return null;
         }
-        return events.getItems().get(0);
+        return event.getExtendedProperties().getPrivate().get(key);
+    }
+
+    private String calendarLink(String calendarId) {
+        return "https://calendar.google.com/calendar/r?cid=" + calendarId;
     }
 
     private Event buildEvent(MatchFixture match, ZoneId displayZone) {
